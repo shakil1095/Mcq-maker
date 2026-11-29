@@ -1,0 +1,465 @@
+=== settings.gradle.kts ===
+pluginManagement {
+    repositories { google(); mavenCentral(); gradlePluginPortal() }
+}
+dependencyResolutionManagement {
+    repositories { google(); mavenCentral() }
+}
+rootProject.name = "AiStudio"
+include(":app")
+=== build.gradle.kts ===
+plugins {
+    id("com.android.application") version "8.5.2" apply false
+    id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+}
+=== gradle.properties ===
+android.useAndroidX=true
+org.gradle.jvmargs=-Xmx3g
+=== app/build.gradle.kts ===
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+}
+android {
+    namespace = "com.shakil.aistudio"
+    compileSdk = 34
+    defaultConfig {
+        applicationId = "com.shakil.aistudio"
+        minSdk = 24
+        targetSdk = 34
+        versionCode = 1
+        versionName = "1.0"
+    }
+    buildFeatures { compose = true }
+    composeOptions { kotlinCompilerExtensionVersion = "1.5.14" }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = "17" }
+}
+dependencies {
+    implementation(platform("androidx.compose:compose-bom:2024.06.00"))
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.activity:activity-compose:1.9.0")
+    implementation("androidx.core:core-ktx:1.13.1")
+}
+=== app/src/main/AndroidManifest.xml ===
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <application
+        android:label="AI Studio"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
+=== app/src/main/java/com/shakil/aistudio/MainActivity.kt ===
+package com.shakil.aistudio
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.os.Bundle
+import android.util.Base64
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+
+class Cfg(val base: String, val key: String, val model: String)
+class Mcq(val q: String, val o: List<String>, val a: Int)
+
+object Api {
+    fun call(c: Cfg, path: String, body: JSONObject?): JSONObject {
+        if (c.base.isBlank() || c.key.isBlank()) throw Exception("API tab-e Base URL ar API Key dao")
+        val con = URL(c.base.trim().trimEnd('/') + path).openConnection() as HttpURLConnection
+        con.connectTimeout = 30000
+        con.readTimeout = 180000
+        con.setRequestProperty("Authorization", "Bearer " + c.key.trim())
+        if (body != null) {
+            con.requestMethod = "POST"
+            con.setRequestProperty("Content-Type", "application/json")
+            con.doOutput = true
+            con.outputStream.use { it.write(body.toString().toByteArray()) }
+        }
+        val code = con.responseCode
+        val st = if (code in 200..299) con.inputStream else con.errorStream
+        val txt = st?.bufferedReader()?.use { it.readText() } ?: ""
+        if (code !in 200..299) throw Exception("HTTP $code: " + txt.take(300))
+        return try { JSONObject(txt) } catch (e: Exception) { throw Exception("Invalid response: " + txt.take(200)) }
+    }
+    fun reply(j: JSONObject): String =
+        j.getJSONArray("choices").getJSONObject(0).getJSONObject("message").optString("content")
+    fun chat(c: Cfg, messages: JSONArray, max: Int? = null): String {
+        val b = JSONObject().put("model", c.model).put("messages", messages)
+        if (max != null) b.put("max_tokens", max)
+        return reply(call(c, "/chat/completions", b))
+    }
+}
+
+fun encodeImage(ctx: Context, uri: Uri): String {
+    val o1 = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, o1) }
+    var s = 1
+    while (maxOf(o1.outWidth, o1.outHeight) / s > 1800) s *= 2
+    val o2 = BitmapFactory.Options().apply { inSampleSize = s }
+    val bmp = ctx.contentResolver.openInputStream(uri)!!.use { BitmapFactory.decodeStream(it, null, o2) }!!
+    val bo = ByteArrayOutputStream()
+    bmp.compress(Bitmap.CompressFormat.JPEG, 80, bo)
+    return "data:image/jpeg;base64," + Base64.encodeToString(bo.toByteArray(), Base64.NO_WRAP)
+}
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent {
+            MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
+                Surface(Modifier.fillMaxSize()) { App(this) }
+            }
+        }
+    }
+}
+
+@Composable
+fun Tab(show: Boolean, c: @Composable () -> Unit) {
+    Box(if (show) Modifier.fillMaxSize() else Modifier.size(0.dp)) { c() }
+}
+
+@Composable
+fun App(ctx: Context) {
+    val p = remember { ctx.getSharedPreferences("cfg", 0) }
+    val base = remember { mutableStateOf(p.getString("base", "") ?: "") }
+    val key = remember { mutableStateOf(p.getString("key", "") ?: "") }
+    val model = remember { mutableStateOf(p.getString("model", "") ?: "") }
+    var tab by remember { mutableStateOf(0) }
+    val cfg = { Cfg(base.value, key.value, model.value) }
+    Scaffold(
+        modifier = Modifier.systemBarsPadding(),
+        bottomBar = {
+            NavigationBar {
+                listOf("💬 Chat", "📝 MCQ", "⚙️ API").forEachIndexed { i, t ->
+                    NavigationBarItem(selected = tab == i, onClick = { tab = i }, icon = { Text(t) })
+                }
+            }
+        }
+    ) { pad ->
+        Box(Modifier.padding(pad).fillMaxSize()) {
+            Tab(tab == 0) { ChatScreen(ctx, cfg) }
+            Tab(tab == 1) { McqScreen(ctx, cfg) }
+            Tab(tab == 2) { SettingsScreen(p, base, key, model) }
+        }
+    }
+}
+
+@Composable
+fun SettingsScreen(
+    p: android.content.SharedPreferences,
+    base: MutableState<String>, key: MutableState<String>, model: MutableState<String>
+) {
+    val scope = rememberCoroutineScope()
+    var status by remember { mutableStateOf("") }
+    var models by remember { mutableStateOf(listOf<String>()) }
+    var q by remember { mutableStateOf("") }
+    fun cfg() = Cfg(base.value, key.value, model.value)
+    Column(Modifier.fillMaxSize().padding(12.dp).verticalScroll(rememberScrollState())) {
+        Text("API Settings", style = MaterialTheme.typography.titleLarge)
+        OutlinedTextField(base.value, { base.value = it }, label = { Text("Base URL (https://.../v1)") },
+            singleLine = true, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(key.value, { key.value = it }, label = { Text("API Key") }, singleLine = true,
+            visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(model.value, { model.value = it }, label = { Text("Model") },
+            singleLine = true, modifier = Modifier.fillMaxWidth())
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 8.dp)) {
+            Button({
+                p.edit().putString("base", base.value).putString("key", key.value)
+                    .putString("model", model.value).apply()
+                status = "Saved ✓"
+            }) { Text("Save") }
+            OutlinedButton({
+                status = "Testing..."
+                scope.launch {
+                    status = withContext(Dispatchers.IO) {
+                        try {
+                            val c = cfg()
+                            if (c.model.isNotBlank()) {
+                                val r = Api.chat(c, JSONArray().put(JSONObject().put("role", "user").put("content", "Say hi")), 10)
+                                "✅ Connected!\nReply: " + r.take(100)
+                            } else {
+                                val j = Api.call(c, "/models", null)
+                                "✅ Connected! ${j.getJSONArray("data").length()} models"
+                            }
+                        } catch (e: Exception) { "❌ " + e.message }
+                    }
+                }
+            }) { Text("Connection Test") }
+        }
+        Text(status, Modifier.padding(vertical = 8.dp))
+        Divider()
+        Button({
+            status = "Loading models..."
+            scope.launch {
+                val r = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val a = Api.call(cfg(), "/models", null).getJSONArray("data")
+                        List(a.length()) { a.getJSONObject(it).getString("id") }.sorted()
+                    }
+                }
+                r.onSuccess { models = it; status = "${it.size} models paoa gese" }
+                    .onFailure { status = "❌ " + it.message }
+            }
+        }, Modifier.padding(top = 8.dp)) { Text("Available Models ano") }
+        OutlinedTextField(q, { q = it }, label = { Text("Search model...") }, singleLine = true,
+            modifier = Modifier.fillMaxWidth())
+        models.filter { it.contains(q, true) }.take(150).forEach { m ->
+            Text(m, Modifier.fillMaxWidth().clickable { model.value = m; status = "Selected: $m (Save chapo)" }
+                .padding(vertical = 10.dp),
+                color = if (m == model.value) MaterialTheme.colorScheme.primary else Color.Unspecified)
+            Divider()
+        }
+    }
+}
+
+@Composable
+fun ChatScreen(ctx: Context, cfg: () -> Cfg) {
+    val scope = rememberCoroutineScope()
+    val msgs = remember { mutableStateListOf<Pair<Boolean, String>>() }
+    val hist = remember { mutableListOf<JSONObject>() }
+    val atts = remember { mutableStateListOf<Pair<Boolean, String>>() }
+    var input by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
+        scope.launch(Dispatchers.IO) {
+            uris.forEach { u ->
+                try {
+                    val img = ctx.contentResolver.getType(u)?.startsWith("image/") == true
+                    val d = if (img) encodeImage(ctx, u)
+                    else ctx.contentResolver.openInputStream(u)!!.bufferedReader().use { it.readText() }.take(30000)
+                    withContext(Dispatchers.Main) { atts.add(Pair(img, d)) }
+                } catch (e: Exception) { }
+            }
+        }
+    }
+    fun send() {
+        if (busy || (input.isBlank() && atts.isEmpty())) return
+        val t = input
+        val a = atts.toList()
+        input = ""; atts.clear(); busy = true
+        msgs.add(Pair(true, t + if (a.isNotEmpty()) "\n📎 ${a.size} attachment" else ""))
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                try {
+                    var text = t
+                    a.filter { !it.first }.forEach { text += "\n\n[File]\n" + it.second }
+                    val imgs = a.filter { it.first }
+                    val m = JSONObject().put("role", "user")
+                    if (imgs.isEmpty()) m.put("content", text) else {
+                        val arr = JSONArray()
+                        arr.put(JSONObject().put("type", "text").put("text", text.ifBlank { "Answer from the image" }))
+                        imgs.forEach {
+                            arr.put(JSONObject().put("type", "image_url")
+                                .put("image_url", JSONObject().put("url", it.second)))
+                        }
+                        m.put("content", arr)
+                    }
+                    hist.add(m)
+                    val r = Api.chat(cfg(), JSONArray(hist))
+                    hist.add(JSONObject().put("role", "assistant").put("content", r))
+                    r
+                } catch (e: Exception) {
+                    if (hist.isNotEmpty() && hist.last().getString("role") == "user") hist.removeAt(hist.size - 1)
+                    "❌ " + e.message
+                }
+            }
+            msgs.add(Pair(false, res)); busy = false
+        }
+    }
+    Column(Modifier.fillMaxSize().padding(8.dp)) {
+        LazyColumn(Modifier.weight(1f)) {
+            items(msgs) { m ->
+                Card(Modifier.fillMaxWidth().padding(vertical = 4.dp), colors = CardDefaults.cardColors(
+                    containerColor = if (m.first) MaterialTheme.colorScheme.primaryContainer
+                    else MaterialTheme.colorScheme.surfaceVariant)) {
+                    SelectionContainer { Text(m.second, Modifier.padding(10.dp)) }
+                }
+            }
+        }
+        if (busy) Text("Thinking...", Modifier.padding(4.dp))
+        if (atts.isNotEmpty()) Text("📎 ${atts.size} file attached", Modifier.padding(4.dp))
+        Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+            TextButton({ pick.launch("*/*") }) { Text("📎") }
+            OutlinedTextField(input, { input = it }, Modifier.weight(1f), placeholder = { Text("Message...") }, maxLines = 4)
+            TextButton({ send() }, enabled = !busy) { Text("Send") }
+        }
+    }
+}
+
+@Composable
+fun McqScreen(ctx: Context, cfg: () -> Cfg) {
+    val scope = rememberCoroutineScope()
+    val imgs = remember { mutableStateListOf<String>() }
+    var n by remember { mutableStateOf("10") }
+    var extra by remember { mutableStateOf("") }
+    var mode by remember { mutableStateOf(1) }
+    var status by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    val qs = remember { mutableStateListOf<Mcq>() }
+    val sel = remember { mutableStateListOf<Int>() }
+    var done by remember { mutableStateOf(false) }
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
+        scope.launch(Dispatchers.IO) {
+            uris.forEach { u ->
+                try { val d = encodeImage(ctx, u); withContext(Dispatchers.Main) { imgs.add(d) } }
+                catch (e: Exception) { }
+            }
+        }
+    }
+    fun reset() { sel.clear(); repeat(qs.size) { sel.add(-1) }; done = false }
+    fun gen() {
+        val count = n.toIntOrNull() ?: 10
+        if (imgs.isEmpty()) { status = "Age ekta chobi dao"; return }
+        busy = true; status = "MCQ banano hocche ($count ta)..."
+        val snap = imgs.toList()
+        val ex = extra
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val prompt = """Analyze the attached book page image(s) and create exactly $count multiple-choice questions from the content. Each question must have exactly 4 options with only one correct answer; the other 3 must be plausible distractors. Write in the same language as the book content. $ex
+Return ONLY a valid JSON array, no markdown, no explanation, like: [{"q":"question","options":["A text","B text","C text","D text"],"answer":0}] where "answer" is the 0-based index of the correct option."""
+                    val parts = JSONArray().put(JSONObject().put("type", "text").put("text", prompt))
+                    snap.forEach {
+                        parts.put(JSONObject().put("type", "image_url").put("image_url", JSONObject().put("url", it)))
+                    }
+                    val r = Api.chat(cfg(), JSONArray().put(JSONObject().put("role", "user").put("content", parts)))
+                    val arr = JSONArray(r.substring(r.indexOf('['), r.lastIndexOf(']') + 1))
+                    val out = mutableListOf<Mcq>()
+                    for (i in 0 until arr.length()) {
+                        try {
+                            val o = arr.getJSONObject(i)
+                            val oa = o.getJSONArray("options")
+                            val ops = List(oa.length()) { oa.getString(it) }
+                            val an = o.getInt("answer")
+                            if (ops.size >= 2 && an in ops.indices) out.add(Mcq(o.getString("q"), ops, an))
+                        } catch (e: Exception) { }
+                    }
+                    out.take(count)
+                }
+            }
+            res.onSuccess {
+                if (it.isEmpty()) status = "❌ Valid MCQ paoa jayni"
+                else { qs.clear(); qs.addAll(it); reset(); status = "✅ ${it.size} ta MCQ toiri hoyeche" +
+                        if (it.size < count) " (chaile abar try koro)" else "" }
+            }.onFailure { status = "❌ " + it.message }
+            busy = false
+        }
+    }
+    LazyColumn(Modifier.fillMaxSize().padding(12.dp)) {
+        item {
+            Column {
+                Text("MCQ Maker", style = MaterialTheme.typography.titleLarge)
+                Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                    Button({ pick.launch("image/*") }) { Text("📷 Chobi dao") }
+                    Text("  ${imgs.size} ta chobi")
+                    if (imgs.isNotEmpty()) TextButton({ imgs.clear() }) { Text("Clear") }
+                }
+                OutlinedTextField(n, { n = it }, label = { Text("Koyta MCQ?") }, singleLine = true,
+                    modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(extra, { extra = it }, label = { Text("Extra nirdesh (optional)") },
+                    singleLine = true, modifier = Modifier.fillMaxWidth())
+                listOf(
+                    1 to "Mode 1: Sothik uttor age theke dekhabe",
+                    2 to "Mode 2: Select korle sathe sathe thik/vul",
+                    3 to "Mode 3: Sob select kore Confirm dile result"
+                ).forEach { (m, t) ->
+                    Row(Modifier.clickable { mode = m; reset() }, verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                        RadioButton(mode == m, { mode = m; reset() })
+                        Text(t)
+                    }
+                }
+                Button({ gen() }, enabled = !busy, modifier = Modifier.padding(top = 8.dp)) { Text("MCQ banao") }
+                Text(status, Modifier.padding(vertical = 8.dp))
+                if (mode == 3 && done) {
+                    var c = 0; var w = 0; var s = 0
+                    qs.forEachIndexed { i, q -> if (sel[i] < 0) s++ else if (sel[i] == q.a) c++ else w++ }
+                    Text("Total ${qs.size}: ✅ Sothik $c   ❌ Vul $w   ⏭ Skip $s",
+                        fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
+                }
+            }
+        }
+        itemsIndexed(qs) { i, q ->
+            val show = mode == 1 || (mode == 2 && sel[i] >= 0) || (mode == 3 && done)
+            Card(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+                Column(Modifier.padding(12.dp)) {
+                    Text("${i + 1}. ${q.q}", fontWeight = FontWeight.Bold)
+                    q.o.forEachIndexed { k, o ->
+                        val bg = when {
+                            show && k == q.a -> Color(0x5522C55E)
+                            show && k == sel[i] -> Color(0x55EF4444)
+                            k == sel[i] -> MaterialTheme.colorScheme.primaryContainer
+                            else -> Color.Transparent
+                        }
+                        Surface(
+                            color = bg, shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp).clickable {
+                                if (mode == 2 && sel[i] < 0) sel[i] = k
+                                else if (mode == 3 && !done) sel[i] = k
+                            }
+                        ) { Text("${'A' + k}) $o", Modifier.padding(10.dp)) }
+                    }
+                    if (mode == 3 && done) {
+                        val ans = 'A' + q.a
+                        Text(
+                            when {
+                                sel[i] < 0 -> "⏭ Uttor dao ni | Sothik: $ans"
+                                sel[i] == q.a -> "✅ Sothik"
+                                else -> "❌ Tumi dile: ${'A' + sel[i]} | Sothik: $ans"
+                            }, fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+        }
+        if (mode == 3 && qs.isNotEmpty()) item {
+            Button({ if (done) reset() else done = true }, Modifier.padding(vertical = 8.dp)) {
+                Text(if (done) "Abar try koro" else "Confirm ✔ (${sel.count { it >= 0 }}/${qs.size})")
+            }
+        }
+    }
+}
